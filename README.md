@@ -2,6 +2,12 @@
 
 CrisisViT adapts a vision transformer to classify social-media images during disasters. The paper evaluates four downstream tasks: disaster type, informativeness, humanitarian category and damage severity. This repository includes PyTorch training scripts and four encoder checkpoints pretrained on Incidents1M. [Read the paper](https://arxiv.org/abs/2401.02838).
 
+## Contact
+
+I completed my PhD at the University of Glasgow and have since left the university. I no longer receive email at the Glasgow address listed for me in the paper. If you have questions about this work, please email me at <longkukuhi@gmail.com>.
+
+— Zijun Long
+
 ## Choose a pretrained checkpoint
 
 | Pretraining signal on Incidents1M | Weights |

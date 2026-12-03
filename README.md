@@ -10,6 +10,8 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Choose a pretrained checkpoint
 
+The four original Glasgow SharePoint links below returned HTTP 404 when accessed without signing in. For questions about a checkpoint, email [Zijun Long](#contact) and include the pretraining signal shown in the table.
+
 | Pretraining signal on Incidents1M | Weights |
 | --- | --- |
 | Incident and place labels jointly | [Download checkpoint](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EcZ0GDd28xFAkpSHNgal588BGM_aj_U_ujF_FxCCHufv5A?e=B5Wql1) |

@@ -10,14 +10,12 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Choose a pretrained checkpoint
 
-The four original Glasgow SharePoint links below returned HTTP 404 when accessed without signing in. For questions about a checkpoint, email [Zijun Long](#contact) and include the pretraining signal shown in the table.
-
 | Pretraining signal on Incidents1M | Weights |
 | --- | --- |
-| Incident and place labels jointly | [Download checkpoint](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EcZ0GDd28xFAkpSHNgal588BGM_aj_U_ujF_FxCCHufv5A?e=B5Wql1) |
-| Incident labels | [Download checkpoint](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EX3LWhOpmLFNniLH08dzI6sBpJJs3s2Wp0XYQ1r4VWPNNg?e=bVCRoT) |
-| Place labels | [Download checkpoint](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/ETrtXvO_dWpHpLb3-VuC1-0B7ZNrs1uikQq-2jSyjgrkrw?e=XRYSOq) |
-| Unsupervised pretraining | [Download checkpoint](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EZln7ue-u2ZHsyYrc8uVzNABB5xXECYJkdZXOhgM-q3gaQ?e=QeIzjs) |
+| Incident and place labels jointly | [Download checkpoint](https://drive.google.com/file/d/1UX3jZhoxuMzLX818f_XehepaT_1eCnpL/view?usp=drive_web) |
+| Incident labels | [Download checkpoint](https://drive.google.com/file/d/1uoH-Xv77ilA3SqDioQaLRA66bv3S2N1N/view?usp=drive_web) |
+| Place labels | [Download checkpoint](https://drive.google.com/file/d/1ZjifKh3mqhIACJrwk7Ax3F8uLFmlHtS5/view?usp=drive_web) |
+| Unsupervised pretraining | [Download checkpoint](https://drive.google.com/file/d/12JQDh56bxN0-nCNw7EgrPZWsFb0b7ETk/view?usp=drive_web) |
 
 ## Fine-tune on a crisis classification task
 

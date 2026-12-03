@@ -1,6 +1,6 @@
 import argparse
 import os
-import ruamel.yaml as yaml
+from ruamel.yaml import YAML
 import numpy as np
 import random
 import time
@@ -16,12 +16,9 @@ from util import utils
 from util.dataset import create_dataset, create_sampler, create_loader
 from scheduler import create_scheduler
 from optim import create_optimizer
-import wandb
 
-from modeling.crisis_vit import CrisisVit, CrisisCNN
+from modeling.crisis_vit import CrisisVit, CrisisCNN, load_encoder_weights
 from torch.utils.data import RandomSampler
-from timm.models.layers import trunc_normal_
-from modeling.mae.pos_embed import interpolate_pos_embed
 
 def vl_train(model, data_loader, optimizer, epoch, warmup_steps, device, scheduler, config, args):
     # train
@@ -96,76 +93,17 @@ def vl_train(model, data_loader, optimizer, epoch, warmup_steps, device, schedul
     print("Averaged stats:", metric_logger.global_avg())
     return {k: float("{:.4f}".format(meter.global_avg)) for k, meter in metric_logger.meters.items()}
 
-def vl_train_contrast(model, data_loader, optimizer, epoch, warmup_steps, device, scheduler, config):
-    # train
-    model.train()
-
-    metric_logger = utils.MetricLogger(delimiter="  ")
-    metric_logger.add_meter('lr', utils.SmoothedValue(window_size=50, fmt='{value:.6f}'))
-    metric_logger.add_meter('loss_itc', utils.SmoothedValue(window_size=50, fmt='{value:.4f}'))
-    metric_logger.add_meter('loss_itm', utils.SmoothedValue(window_size=50, fmt='{value:.4f}'))
-    if config['mlm'] is True:
-        metric_logger.add_meter('loss_mlm', utils.SmoothedValue(window_size=50, fmt='{value:.4f}'))
-
-    header = 'Train Epoch: [{}]'.format(epoch)
-    print_freq = 50
-    step_size = 100
-    warmup_iterations = warmup_steps * step_size
-
-    if args.distributed:
-        data_loader.sampler.set_epoch(epoch)
-
-    for i, (image, image_aug, text)  in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
-
-        optimizer.zero_grad()
-
-        image = image.to(device, non_blocking=True)
-        image_aug = image_aug.to(device, non_blocking=True)
-
-        text_input = tokenizer(text, padding='longest', truncation=True, max_length=25, return_tensors="pt").to(device)
-
-        if epoch>0:
-            alpha = config['alpha']
-        else:
-            alpha = config['alpha']*min(1,i/len(data_loader))
-
-        if config['mlm'] is True:
-            loss_itc, loss_itm, loss_mlm = model(text=text_input, image=image, image_aug=image_aug,device=device, alpha=alpha, freeze_att_score=config['freeze_att_score'])
-            loss = loss_itc + loss_itm + loss_mlm
-
-        else:
-            loss_itc, loss_itm = model(text=text_input, image=image, image_aug=image_aug, device=device, alpha = alpha, freeze_att_score=config['freeze_att_score'])
-            loss = loss_itc + loss_itm
-
-
-        loss.backward()
-        optimizer.step()
-
-        metric_logger.update(loss_itc=loss_itc.item())
-        metric_logger.update(loss_itm=loss_itm.item())
-        if config['mlm'] is True:
-            metric_logger.update(loss_mlm=loss_mlm.item())
-        metric_logger.update(lr=optimizer.param_groups[0]["lr"])
-
-        if epoch == 0 and i % step_size == 0 and i <= warmup_iterations:
-            scheduler.step(i // step_size)
-
-        if i % 3000 == 0:
-            date_time = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
-            print(date_time)
-
-            # gather the stats from all processes
-    metric_logger.synchronize_between_processes()
-    date_time = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
-    print("Time:", date_time, "Averaged stats:", metric_logger.global_avg())
-    return {k: float("{:.4f}".format(meter.global_avg)) for k, meter in metric_logger.meters.items()}
-
 @torch.no_grad()
 def evaluation(model, data_loader, device, args):
+    model = utils.evaluation_model(model)
     model.eval()
 
     metric_logger = utils.MetricLogger(delimiter="  ")
 
+    if args.task in ('incidence', 'multi'):
+        metric_logger.add_meter('acc_inci', utils.SmoothedValue())
+    if args.task in ('place', 'multi'):
+        metric_logger.add_meter('acc_plac', utils.SmoothedValue())
     header = 'Evaluation:'
     print_freq = 50
 
@@ -236,10 +174,9 @@ def main(args, config):
 
     #### Dataset ####
     print("Creating dataset")
-    if config['distill'] is True:
-        datasets = create_dataset('pretrain_momentum', config)
-    else:
-        datasets = create_dataset('pretrain', config)
+    if config['distill']:
+        raise ValueError('Momentum distillation requires a dataset and model not included in this release')
+    datasets = create_dataset('pretrain', config)
 
     if args.distributed:
         num_tasks = utils.get_world_size()
@@ -252,6 +189,7 @@ def main(args, config):
 
 
     if utils.is_main_process() and args.wandb_enable:
+        import wandb
         wandb_config = {
             'lr': config['optimizer']['lr'],
             'epochs': config['schedular']['epochs'],
@@ -278,10 +216,14 @@ def main(args, config):
 
     #### Model ####
     print("Creating model")
-    if args.visual_encoder == 'mae':
-        model = CrisisVit(args.visual_encoder, config)
-    elif args.visual_encoder == 'resnet34' or args.visual_encoder == 'resnet101d':
-        model = CrisisCNN(args.visual_encoder, config, args.task)
+    if args.visual_encoder.lower() in ('mae', 'vit'):
+        name = {'mae': 'MAE', 'vit': 'ViT'}[args.visual_encoder.lower()]
+        encoder_weights = None if args.checkpoint or args.finetune else args.visual_encoder_weight
+        model = CrisisVit(name, config, encoder_weights)
+    elif args.visual_encoder in ('resnet34', 'resnet101d'):
+        model = CrisisCNN(args.visual_encoder, config, args.task, pretrained=not (args.checkpoint or args.finetune))
+    else:
+        raise ValueError(f'Unknown encoder: {args.visual_encoder}')
 
     model = model.to(device)
 
@@ -292,14 +234,19 @@ def main(args, config):
 
     if args.checkpoint:
         checkpoint = torch.load(args.checkpoint, map_location='cpu')
-        state_dict = checkpoint['model']
+        weights = checkpoint.get('model', checkpoint)
+        state_dict = {key.removeprefix('module.'): value for key, value in weights.items()}
         if args.resume:
             optimizer.load_state_dict(checkpoint['optimizer'])
             lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
             start_epoch = checkpoint['epoch'] + 1
 
-        msg = model.load_state_dict(state_dict, strict=False)
-        print(msg)
+            print(model.load_state_dict(state_dict, strict=True))
+        else:
+            print(load_encoder_weights(model.img_encoder, state_dict))
+            heads = {key: value for key, value in state_dict.items()
+                     if key.startswith(('cls_head_', 'fc_inci.', 'fc_plac.'))}
+            model.load_state_dict(heads, strict=False)
         print('load checkpoint from %s' % args.checkpoint)
         # if config['distill'] is True:
         #     model.copy_params()
@@ -308,31 +255,8 @@ def main(args, config):
         checkpoint = torch.load(args.finetune, map_location='cpu')
 
         print("Load pre-trained checkpoint from: %s" % args.finetune)
-        checkpoint_model = checkpoint['model']
-        state_dict = model.state_dict()
-        for k in list(checkpoint_model.keys()):
-            checkpoint_model['mae_model.'+k] = checkpoint_model.pop(k)
-
-        for k in ['head.weight', 'head.bias']:
-            if k in checkpoint_model and checkpoint_model[k].shape != state_dict[k].shape:
-                print(f"Removing key {k} from pretrained checkpoint")
-                del checkpoint_model[k]
-
-        # interpolate position embedding
-        interpolate_pos_embed(model, checkpoint_model)
-        interpolate_pos_embed(model, checkpoint_model)
-
-        # load pre-trained model
-        msg = model.load_state_dict(checkpoint_model, strict=False)
-        print(msg)
-
-        # if args.global_pool:
-        #     assert set(msg.missing_keys) == {'head.weight', 'head.bias', 'fc_norm.weight', 'fc_norm.bias'}
-        # else:
-        #     assert set(msg.missing_keys) == {'head.weight', 'head.bias'}
-
-        # manually initialize fc layer
-        trunc_normal_(model.img_encoder.head.weight, std=2e-5)
+        state = checkpoint.get('model', checkpoint)
+        print(load_encoder_weights(model.img_encoder, state))
 
     model_without_ddp = model
     if args.distributed:
@@ -347,14 +271,9 @@ def main(args, config):
         if epoch > 0:
             lr_scheduler.step(epoch + warmup_steps)
 
-        if  config['distill'] is True:
-            train_stats = vl_train_contrast(model, train_loader, optimizer, epoch, warmup_steps,
-                                   device, lr_scheduler, config, args)
-            val_stats = evaluation(model, val_loader, device, args)
-        else:
-            train_stats = vl_train(model, train_loader, optimizer, epoch, warmup_steps,
-                                   device, lr_scheduler, config, args)
-            val_stats = evaluation(model, val_loader, device, args)
+        train_stats = vl_train(model, train_loader, optimizer, epoch, warmup_steps,
+                               device, lr_scheduler, config, args)
+        val_stats = evaluation(model, val_loader, device, args)
 
         if utils.is_main_process():
             log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
@@ -392,19 +311,19 @@ if __name__ == '__main__':
     parser.add_argument('--checkpoint', default='')
     parser.add_argument('--finetune', default='',
                         help='finetune from checkpoint')
-    parser.add_argument('--resume', default=False, type=bool)
+    parser.add_argument('--resume', nargs='?', const=True, default=False, type=utils.parse_bool)
     parser.add_argument('--output_dir', default='output/place/')
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--seed', default=None)
     parser.add_argument('--world_size', default=1, type=int, help='number of distributed processes')
     parser.add_argument('--dist_url', default='env://', help='url used to set up distributed training')
-    parser.add_argument('--distributed', default=True, type=bool)
+    parser.add_argument('--distributed', nargs='?', const=True, default=True, type=utils.parse_bool)
 
-    # parser.add_argument('--multi_task', default=False, type=bool)
-    parser.add_argument('--task', default='incidence', type=str)
+    # parser.add_argument('--multi_task', nargs='?', const=True, default=False, type=utils.parse_bool)
+    parser.add_argument('--task', default='incidence', choices=('incidence', 'place', 'multi'))
     parser.add_argument('--visual_encoder', default='MAE')
-    parser.add_argument('--visual_encoder_weight', default='exchange/mae_finetuned_vit_base.pth')
-    parser.add_argument('--image_res', default=224, type=int, help='The resolution of the image')
+    parser.add_argument('--visual_encoder_weight', default='mae_finetuned_vit_base.pth')
+    parser.add_argument('--image_res', default=None, type=int, help='The resolution of the image')
 
     # wandb
     parser.add_argument('--project', type=str, default='IncidentOneM_task_pretrain',
@@ -415,10 +334,16 @@ if __name__ == '__main__':
                          help='Tag for wandb')
     args = parser.parse_args()
 
-    config = yaml.load(open(args.config, 'r'), Loader=yaml.Loader)
+    yaml = YAML(typ='safe')
+    with open(args.config) as stream:
+        config = yaml.load(stream)
+    if args.image_res is not None:
+        config['image_res'] = args.image_res
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
-    yaml.dump(config, open(os.path.join(args.output_dir, 'config.yaml'), 'w'))
+    if int(os.environ.get('RANK', os.environ.get('SLURM_PROCID', 0))) == 0:
+        with open(os.path.join(args.output_dir, 'config.yaml'), 'w') as stream:
+            yaml.dump(config, stream)
 
     main(args, config)

@@ -1,3 +1,4 @@
+image_root: ../datasets/crisis_vision_benchmarks
 
 batch_size_train: 64
 batch_size_test: 64

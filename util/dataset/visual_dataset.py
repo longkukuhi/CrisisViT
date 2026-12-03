@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 
@@ -37,7 +38,8 @@ class contrastive_pretrain_dataset(Dataset):
 
 
 class pretrain_dataset(Dataset):
-    def __init__(self, ann_file, transform):
+    def __init__(self, ann_file, transform, image_root='../../datasets/incidentonem/images/images_train/'):
+        self.image_root = image_root
         self.ann = []
         for f in ann_file:
             self.ann += json.load(open(f, 'r'))
@@ -57,7 +59,7 @@ class pretrain_dataset(Dataset):
         labels_plac = ann['places_pos_num'][0]
 
         img_name = ann['image']
-        img_path = os.path.join('../../datasets/incidentonem/images/images_train/', img_name)
+        img_path = os.path.join(self.image_root, img_name)
         # img_path = os.path.join('../datasets/incidentonem_data2img/images/images_train/images_train/', img_name)
 
         image = Image.open(img_path).convert('RGB')
@@ -67,7 +69,8 @@ class pretrain_dataset(Dataset):
 
 
 class binary_incidentonem(Dataset):
-    def __init__(self, ann_file, transform, task, category):
+    def __init__(self, ann_file, transform, task, category, image_root='../datasets/incidentonem/images/images_train/'):
+        self.image_root = image_root
         self.ann = []
         for f in ann_file:
             self.ann += json.load(open(f, 'r'))
@@ -87,7 +90,7 @@ class binary_incidentonem(Dataset):
         label = ann[self.task][self.category]
 
         img_name = ann['image']
-        img_path = os.path.join('../datasets/incidentonem/images/images_train/', img_name)
+        img_path = os.path.join(self.image_root, img_name)
 
 
         image = Image.open(img_path).convert('RGB')
@@ -99,8 +102,17 @@ class binary_incidentonem(Dataset):
 
 
 class crisis_image_benchmarks(Dataset):
-    def __init__(self, ann_file, transform):
-        self.df = pd.read_csv(ann_file, sep=',')
+    def __init__(self, ann_file, transform, image_root='../datasets/crisis_vision_benchmarks'):
+        with open(ann_file, newline='', encoding='utf-8-sig') as stream:
+            header = stream.readline()
+        for delimiter in ('\t', ','):
+            columns = next(csv.reader([header], delimiter=delimiter))
+            if {'image_path', 'class_label_num'}.issubset(columns):
+                break
+        else:
+            raise ValueError(f'{ann_file} must contain image_path and class_label_num columns')
+        self.df = pd.read_csv(ann_file, sep=delimiter)
+        self.image_root = image_root
         self.transform = transform
 
         print(f'loading csv {ann_file} file done!')
@@ -116,7 +128,7 @@ class crisis_image_benchmarks(Dataset):
         label = ann['class_label_num']
 
         img_name = ann['image_path']
-        img_path = os.path.join('../datasets/crisis_vision_benchmarks', img_name)
+        img_path = os.path.join(self.image_root, img_name)
 
         image = Image.open(img_path).convert('RGB')
         image = self.transform(image)

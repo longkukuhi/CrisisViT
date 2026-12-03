@@ -6,11 +6,9 @@ from PIL import Image
 from util.dataset.visual_dataset import contrastive_pretrain_dataset, pretrain_dataset
 from util.dataset.visual_dataset import binary_incidentonem
 from util.dataset.visual_dataset import crisis_image_benchmarks
-from util.dataset.randaugment import RandomAugment
-from util.dataset.utils import GaussianBlur
 from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 
-def create_dataset(dataset, config):
+def create_dataset(dataset, config, evaluate=False):
     # augmentations
     # jinyu: add augmentation
     # todo: add augmentation with augreg
@@ -38,40 +36,21 @@ def create_dataset(dataset, config):
         normalize,
     ])
 
+    image_options = {'image_root': config['image_root']} if 'image_root' in config else {}
     if dataset == 'pretrain':
-        train_dataset  = pretrain_dataset(config['train_file'], train_transform)
-        val_dataset = pretrain_dataset(config['val_file'], test_transform)
-        return train_dataset, val_dataset
+        return (pretrain_dataset(config['train_file'], train_transform, **image_options),
+                pretrain_dataset(config['val_file'], test_transform, **image_options))
 
-    # doataloader for downstream tasks
-    if dataset == 'disaster_types':
-        train_dataset = crisis_image_benchmarks(config['disaster_types']['train_file'], train_transform)
-        val_dataset = crisis_image_benchmarks(config['disaster_types']['val_file'], test_transform)
-        test_dataset = crisis_image_benchmarks(config['disaster_types']['test_file'], test_transform)
-        return train_dataset, val_dataset, test_dataset
-
-    if dataset == 'informativeness':
-        train_dataset =  crisis_image_benchmarks(config['informativeness']['train_file'], train_transform)
-        val_dataset =  crisis_image_benchmarks(config['informativeness']['val_file'], test_transform)
-        test_dataset =  crisis_image_benchmarks(config['informativeness']['test_file'], test_transform)
-        return train_dataset, val_dataset, test_dataset
-    if dataset == 'humanitarian':
-        train_dataset =  crisis_image_benchmarks(config['humanitarian']['train_file'], train_transform)
-        val_dataset =  crisis_image_benchmarks(config['humanitarian']['val_file'], test_transform)
-        test_dataset =  crisis_image_benchmarks(config['humanitarian']['test_file'], test_transform)
-        return train_dataset, val_dataset, test_dataset
-
-    if dataset == 'damage_severity':
-        train_dataset =  crisis_image_benchmarks(config['damage_severity']['train_file'], train_transform)
-        val_dataset =  crisis_image_benchmarks(config['damage_severity']['val_file'], test_transform)
-        test_dataset =  crisis_image_benchmarks(config['damage_severity']['test_file'], test_transform)
-        return train_dataset, val_dataset, test_dataset
+    splits = config[dataset]
+    evaluation_sets = (crisis_image_benchmarks(splits['val_file'], test_transform, **image_options),
+                       crisis_image_benchmarks(splits['test_file'], test_transform, **image_options))
+    if evaluate:
+        return evaluation_sets
+    train_set = crisis_image_benchmarks(splits['train_file'], train_transform, **image_options)
+    return (train_set, *evaluation_sets)
 
 
-    # if dataset == 'damage_severity':
-    #     return crisis_image_benchmarks(config['damage_severity'], RandomAugment(2, 5))
-
-def create_binary_dataset(dataset, config, task):
+def create_binary_dataset(dataset, config, task, evaluate=False):
     # augmentations
     # jinyu: add augmentation
     # todo: add augmentation with augreg
@@ -99,15 +78,13 @@ def create_binary_dataset(dataset, config, task):
         normalize,
     ])
 
-    if dataset == 'incidents':
-        train_dataset = binary_incidentonem(config['incidentonem_train'], train_transform, "incidents_binary", task)
-        val_dataset = binary_incidentonem(config['incidentonem_val'], test_transform, "incidents_binary", task)
-        return train_dataset, val_dataset
-
-    if dataset == 'places':
-        train_dataset = binary_incidentonem(config['incidentonem_train'], train_transform, "places_binary", task)
-        val_dataset = binary_incidentonem(config['incidentonem_val'], test_transform, "places_binary", task)
-        return train_dataset, val_dataset
+    image_options = {'image_root': config['image_root']} if 'image_root' in config else {}
+    label_key = {'incidents': 'incidents_binary', 'places': 'places_binary'}[dataset]
+    val_set = binary_incidentonem(config['incidentonem_val'], test_transform, label_key, task, **image_options)
+    if evaluate:
+        return (val_set,)
+    train_set = binary_incidentonem(config['incidentonem_train'], train_transform, label_key, task, **image_options)
+    return train_set, val_set
 
 
 def vqa_collate_fn(batch):
@@ -124,8 +101,10 @@ def vqa_collate_fn(batch):
 def create_sampler(datasets, shuffles, num_tasks, global_rank):
     samplers = []
     for dataset, shuffle in zip(datasets, shuffles):
-        sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=num_tasks, rank=global_rank,
-                                                      shuffle=shuffle)
+        if shuffle:
+            sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=num_tasks, rank=global_rank)
+        else:
+            sampler = range(global_rank, len(dataset), num_tasks)
         samplers.append(sampler)
     return samplers
 

@@ -19,8 +19,8 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Fine-tune on a crisis classification task
 
-1. Prepare the images and the train, development and test TSV files for all four downstream tasks. Set their paths in [configs/downstream.yaml](configs/downstream.yaml). The configuration groups the split files by task.
-2. Set up a CUDA PyTorch environment with the dependencies imported by the scripts, including torchvision, timm, ruamel.yaml and wandb. The repository supplies experiment configurations and does not pin a complete Python environment.
+1. Prepare the images and the train, development and test TSV files for all four downstream tasks. Set the image directory under `image_root` and the split paths in [configs/downstream.yaml](configs/downstream.yaml). The configuration groups the split files by task.
+2. Use matching PyTorch and torchvision builds. The CPU regression tests were run with Python 3.10, PyTorch 1.13.1, torchvision 0.14.1, timm 0.3.2, NumPy 1.23.5, pandas and ruamel.yaml. In this timm release, apply the [upstream compatibility fix](https://github.com/huggingface/pytorch-image-models/issues/420#issuecomment-776459842) for the removed `torch._six.container_abcs` import. The separate 224-pixel `ViT` backbone needs a timm release that includes `vit_base_patch16_224_in21k`, such as 0.4.12. Install TensorBoard for masked-autoencoder pretraining and wandb if using `--wandb_enable`.
 3. Set the downloaded encoder checkpoint path and launch from the repository root. The downstream script uses a 224-pixel input by default.
 
 ```bash
@@ -29,10 +29,10 @@ python finetune.py --config configs/downstream.yaml \
   --output_dir output/downstream
 ```
 
-The script records its configuration under the output directory and saves the best validation checkpoint during training. To inspect the model and loading logic, see [modeling/crisis_vit.py](modeling/crisis_vit.py) and [finetune.py](finetune.py).
+Each task saves its validation-selected weights under `checkpoint_best_<task>.pth`. Add `--task dt`, `info`, `human` or `damage` to train one task. To evaluate a saved model, use `--evaluate --checkpoint output/downstream/checkpoint_best_info.pth` with the same configuration and encoder. Older downstream checkpoints need an explicit `--task`. Evaluation reads only the validation and test splits. To inspect the model and loading logic, see [modeling/crisis_vit.py](modeling/crisis_vit.py) and [finetune.py](finetune.py).
 
 ## Pretraining and release history
 
-The repository also includes [MAE pretraining](main_pretrain.py) with [its configuration](configs/mae.yaml), plus [crisis pretraining](crisis_pretrain.py) and [binary pretraining](binary_pretrain.py). The binary pretraining script reads Incidents1M split paths from [configs/pretrain.yaml](configs/pretrain.yaml). Code was released in March 2023 and pretrained weights in August 2024.
+The repository also includes [supervised incident and place classification](main_pretrain.py) with [its configuration](configs/mae.yaml), [masked-autoencoder pretraining](crisis_pretrain.py) on an ImageFolder supplied via `--data_path`, and [binary pretraining](binary_pretrain.py). The binary pretraining script reads Incidents1M split paths from [configs/pretrain.yaml](configs/pretrain.yaml). Code was released in March 2023 and pretrained weights in August 2024.
 
 **Reference** — Zijun Long, Richard McCreadie and Muhammad Imran. *CrisisViT: A Robust Vision Transformer for Crisis Image Classification*. [Paper](https://arxiv.org/abs/2401.02838).

@@ -1,3 +1,4 @@
+image_root: ../../datasets/incidentonem/images/images_train
 train_file: [  './data/both_one_pos_train.json',
             ]
 val_file: [  './data/both_one_pos_val.json',

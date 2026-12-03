@@ -1,3 +1,4 @@
+import argparse
 import numpy as np
 import io
 import os
@@ -33,7 +34,7 @@ class SmoothedValue(object):
         """
         if not is_dist_avail_and_initialized():
             return
-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
+        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda' if dist.get_backend() == 'nccl' else 'cpu')
         dist.barrier()
         dist.all_reduce(t)
         t = t.tolist()
@@ -158,7 +159,15 @@ class MetricLogger(object):
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
         print('{} Total time: {} ({:.4f} s / it)'.format(
-            header, total_time_str, total_time / len(iterable)))
+            header, total_time_str, total_time / max(i, 1)))
+
+
+def parse_bool(value):
+    if value.lower() in ('true', '1', 'yes'):
+        return True
+    if value.lower() in ('false', '0', 'no'):
+        return False
+    raise argparse.ArgumentTypeError('expected true or false')
 
 
 class AttrDict(dict):
@@ -214,6 +223,15 @@ def is_dist_avail_and_initialized():
     return True
 
 
+def evaluation_model(model):
+    # Uneven evaluation shards must never enter a per-forward DDP collective.
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        for buffer in model.module.buffers():
+            dist.broadcast(buffer, src=0)
+        return model.module
+    return model
+
+
 def get_world_size():
     if not is_dist_avail_and_initialized():
         return 1
@@ -236,6 +254,8 @@ def save_on_master(*args, **kwargs):
 
 
 def init_distributed_mode(args):
+    if not args.distributed:
+        return
     if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ['WORLD_SIZE'])

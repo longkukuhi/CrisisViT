@@ -6,59 +6,80 @@ import torch
 from timm.models.layers import create_classifier
 import timm
 
-def prepare_mae_model(model_name='vit_base_patch16', chkpt_dir='mae_finetuned_vit_base.pth',):
-    model = models_vit.__dict__[model_name](
-        drop_path_rate=0.1,
-        global_pool=True,
-    )
-    # load model
-    if chkpt_dir is not None:
+from util.pos_embed import interpolate_pos_embed
+
+
+def load_encoder_weights(encoder, state):
+    """Load a bare MAE/ViT or an encoder from a CrisisViT training checkpoint."""
+    state = {key.removeprefix('module.'): value for key, value in state.items()}
+    for prefix in ('visual_encoder.', 'img_encoder.', 'mae_model.'):
+        if any(key.startswith(prefix) for key in state):
+            state = {key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)}
+            break
+    if hasattr(encoder, 'pos_embed'):
+        interpolate_pos_embed(encoder, state)
+    expected = encoder.state_dict()
+    backbone = [key for key in expected if key.startswith(('patch_embed.', 'blocks.', 'conv1.', 'layer'))]
+    missing = [key for key in backbone if key not in state and not key.endswith('num_batches_tracked')]
+    if not backbone or missing:
+        raise ValueError(f'Checkpoint does not contain the expected encoder weights: {missing[:3]}')
+    for key in ('head.weight', 'head.bias', 'fc.weight', 'fc.bias'):
+        if key in state and (key not in expected or state[key].shape != expected[key].shape):
+            del state[key]
+    return encoder.load_state_dict(state, strict=False)
+
+
+def prepare_mae_model(model_name='vit_base_patch16', chkpt_dir='mae_finetuned_vit_base.pth',
+                      image_res=224, drop_path_rate=0.1, global_pool=True):
+    model = models_vit.__dict__[model_name](img_size=image_res, drop_path_rate=drop_path_rate,
+                                            global_pool=global_pool)
+    if chkpt_dir:
         checkpoint = torch.load(chkpt_dir, map_location='cpu')
-        print("Load pre-trained checkpoint of MAE from: %s" % chkpt_dir)
-        msg = model.load_state_dict(checkpoint['model'], strict=False)
-        print("message of loading MAE model: \n",msg)
-        # if self.config['mae']['global_pool']:
-        #     assert set(msg.missing_keys) == {'head.weight', 'head.bias', 'fc_norm.weight', 'fc_norm.bias'}
-        # else:
-        #     assert set(msg.missing_keys) == {'head.weight', 'head.bias'}
+        print(load_encoder_weights(model, checkpoint.get('model', checkpoint)))
     return model
 
-def prepare_vit_model(image_res):
+
+def prepare_vit_model(image_res, pretrained=True):
 
     if image_res == 224:
-        model = timm.create_model('vit_base_patch16_224_in21k', pretrained=True)
+        if not timm.is_model('vit_base_patch16_224_in21k'):
+            raise ValueError('The 224px ImageNet-21k ViT encoder requires a timm build '
+                             'that registers vit_base_patch16_224_in21k, such as timm 0.4.12')
+        model = timm.create_model('vit_base_patch16_224_in21k', pretrained=pretrained)
         print("The resolution of image is 224")
     elif image_res == 384:
-        model = timm.create_model('vit_base_patch16_384', pretrained=True)
+        model = timm.create_model('vit_base_patch16_384', pretrained=pretrained)
         print("The resolution of image is 384")
+    else:
+        raise ValueError(f'Unsupported ViT resolution: {image_res}')
     return model
 
 
 class CrisisCNN(nn.Module):
-    def __init__(self, model_name, config, task='incidence'):
+    def __init__(self, model_name, config, task='incidence', pretrained=True):
         super(CrisisCNN, self).__init__()
 
         self.image_res = config['image_res']
         self.task = task
 
-        self.img_encoder = self.prepare_img_encoder(model_name, config)
+        self.img_encoder = self.prepare_img_encoder(model_name, config, pretrained)
 
         self.sigmoid = nn.Sigmoid()
 
-    def prepare_img_encoder(self, model_name, config):
+    def prepare_img_encoder(self, model_name, config, pretrained=True):
         if model_name == 'resnet34':
             if self.task == 'incidence':
-                self.img_encoder = timm.create_model('resnet34', pretrained=True,  num_classes=43)
+                self.img_encoder = timm.create_model('resnet34', pretrained=pretrained, num_classes=43)
                 self.global_pool_inci, self.fc_inci = create_classifier(512, 43,
                                                                         pool_type='avg')
 
             elif self.task == 'place':
-                self.img_encoder = timm.create_model('resnet34', pretrained=True, num_classes=49)
+                self.img_encoder = timm.create_model('resnet34', pretrained=pretrained, num_classes=49)
                 self.global_pool_plac, self.fc_plac = create_classifier(512, 49,
                                                                         pool_type='avg')
 
             elif self.task == 'multi':
-                self.img_encoder = timm.create_model('resnet34', pretrained=True, num_classes=1)
+                self.img_encoder = timm.create_model('resnet34', pretrained=pretrained, num_classes=1)
 
                 self.global_pool_inci, self.fc_inci = create_classifier(512, 43,
                                                               pool_type='avg')
@@ -69,17 +90,17 @@ class CrisisCNN(nn.Module):
 
         elif model_name == 'resnet101d':
             if self.task == 'incidence':
-                self.img_encoder = timm.create_model('resnet101d', pretrained=True, num_classes=43)
+                self.img_encoder = timm.create_model('resnet101d', pretrained=pretrained, num_classes=43)
                 self.global_pool_inci, self.fc_inci = create_classifier(512*4, 43,
                                                                         pool_type='avg')
 
             elif self.task == 'place':
-                self.img_encoder = timm.create_model('resnet101d', pretrained=True, num_classes=49)
+                self.img_encoder = timm.create_model('resnet101d', pretrained=pretrained, num_classes=49)
                 self.global_pool_plac, self.fc_plac = create_classifier(512*4, 49,
                                                                         pool_type='avg')
 
             elif self.task == 'multi':
-                self.img_encoder = timm.create_model('resnet101d', pretrained=True, num_classes=1)
+                self.img_encoder = timm.create_model('resnet101d', pretrained=pretrained, num_classes=1)
                 self.global_pool_inci, self.fc_inci = create_classifier(512*4, 43,
                                                                         pool_type='avg')
                 self.global_pool_plac, self.fc_plac = create_classifier(512*4, 49,
@@ -138,32 +159,32 @@ class CrisisCNN(nn.Module):
 
 
 class CrisisVit(nn.Module):
-    def __init__(self, model_name, config):
+    def __init__(self, model_name, config, encoder_weights='mae_finetuned_vit_base.pth'):
         super(CrisisVit, self).__init__()
 
         self.image_res = config['image_res']
 
-        self.img_encoder = self.prepare_img_encoder(model_name, config)
+        self.img_encoder = self.prepare_img_encoder(model_name, config, encoder_weights)
 
         self.cls_head_inci = nn.Sequential(
-            nn.Linear(config['hidden_size'], config['hidden_size']),
+            nn.Linear(self.img_encoder.num_features, config['hidden_size']),
             nn.ReLU(),
             nn.Linear(config['hidden_size'], 43)
         )
 
         self.cls_head_plac = nn.Sequential(
-            nn.Linear(config['hidden_size'], config['hidden_size']),
+            nn.Linear(self.img_encoder.num_features, config['hidden_size']),
             nn.ReLU(),
             nn.Linear(config['hidden_size'], 49)
         )
 
         self.sigmoid = nn.Sigmoid()
 
-    def prepare_img_encoder(self, model_name, config):
+    def prepare_img_encoder(self, model_name, config, encoder_weights='mae_finetuned_vit_base.pth'):
         if model_name == 'ViT':
-            self.img_encoder = prepare_vit_model(self.image_res)
+            self.img_encoder = prepare_vit_model(self.image_res, pretrained=bool(encoder_weights))
         elif model_name == 'MAE':
-            self.img_encoder = prepare_mae_model()
+            self.img_encoder = prepare_mae_model(chkpt_dir=encoder_weights, image_res=self.image_res)
         return self.img_encoder
 
     def forward(self, image, labels_inci=None, labels_plac=None, task='incidence', train=True):
@@ -205,197 +226,62 @@ class CrisisVit(nn.Module):
         return self.img_encoder
 
     def get_vit_model(self):
-        return self.vit_model
+        return self.img_encoder
 
 class CrisisVitPretrainBinary(nn.Module):
-    def __init__(self, model_name, config):
-        super(CrisisVitPretrainBinary, self).__init__()
-
-        self.config = config
-        self.image_res = config['image_res']
-
-
-        if model_name ==  'MAE':
-            self.visual_encoder = self.prepare_mae_model('vit_base_patch16','mae_finetuned_vit_base.pth')
-            print("We load the visual encoder weights from MAE")
-
-        elif model_name == 'ViT':
-            self.visual_encoder = self.prepare_vit_model(config)
-            print("We load the visual encoder weights from ViT")
-
-        self.cls_head = nn.Linear(config['hidden_size'], 2)
-        self.cls_head.apply(self.init_weights)
-
+    def __init__(self, model_name, config, encoder_weights='mae_finetuned_vit_base.pth'):
+        super().__init__()
+        self.visual_encoder = build_visual_encoder(model_name, config, encoder_weights)
+        self.cls_head = nn.Linear(self.visual_encoder.num_features, 2)
+        self.create_binary_cls_head()
 
     def forward(self, image, labels, train=True):
-        # image: (batch_size, 3, image_res, image_res)
-        if train:
-            out = self.visual_encoder.forward_features(image)
-            preds = self.cls_head(out)
-            loss = F.cross_entropy(preds, labels)
-            return loss
-        else:
-            out = self.visual_encoder.forward_features(image)
-            preds = self.cls_head(out)
-            return preds
-
-
-
-    def prepare_mae_model(self, model_name, chkpt_dir, ):
-        model = models_vit.__dict__[model_name](
-            drop_path_rate=self.config['mae']['drop_path'],
-            global_pool=self.config['mae']['global_pool'],
-        )
-        # load model
-        if chkpt_dir is not None:
-            checkpoint = torch.load(chkpt_dir, map_location='cpu')
-            print("Load pre-trained checkpoint of MAE from: %s" % chkpt_dir)
-            msg = model.load_state_dict(checkpoint['model'], strict=False)
-            print("message of loading MAE model: \n", msg)
-
-            # if self.config['mae']['global_pool']:
-            #     assert set(msg.missing_keys) == {'head.weight', 'head.bias', 'fc_norm.weight', 'fc_norm.bias'}
-            # else:
-            #     assert set(msg.missing_keys) == {'head.weight', 'head.bias'}
-
-        return model
-
-    def prepare_vit_model(self, config, visual_model_weight=None):
-
-        if config['image_res'] == 224:
-            model = timm.create_model('vit_base_patch16_224_in21k', pretrained=True)
-            print("The resolution of image is 224")
-        elif config['image_res'] == 384:
-            model = timm.create_model('vit_base_patch16_384', pretrained=True)
-            print("The resolution of image is 384")
-        return model
+        features = self.visual_encoder.forward_features(image)
+        if features.ndim == 4:
+            features = self.visual_encoder.global_pool(features)
+        preds = self.cls_head(features)
+        return F.cross_entropy(preds, labels) if train else preds
 
     def create_binary_cls_head(self):
-        self.cls_head = nn.Linear(self.config['hidden_size'], 2).to('cuda')
+        # Keep the parameters registered with both DDP and the optimizer.
+        nn.init.normal_(self.cls_head.weight, std=0.02)
+        nn.init.zeros_(self.cls_head.bias)
 
-        self.cls_head.apply(self.init_weights)
 
-    def init_weights(self, module):
-        if isinstance(module, (nn.Linear, nn.Embedding)):
-            module.weight.data.normal_(mean=0.0, std=0.02)
-        elif isinstance(module, nn.LayerNorm):
-            module.bias.data.zero_()
-            module.weight.data.fill_(1.0)
+def build_visual_encoder(name, config, encoder_weights):
+    if name == 'MAE':
+        return prepare_mae_model(chkpt_dir=encoder_weights, image_res=config['image_res'],
+                                 drop_path_rate=config['mae']['drop_path'],
+                                 global_pool=config['mae']['global_pool'])
+    if name == 'ViT':
+        return prepare_vit_model(config['image_res'], pretrained=bool(encoder_weights))
+    if name == 'resnet':
+        return timm.create_model('resnet18', pretrained=bool(encoder_weights))
+    raise ValueError(f'Unknown encoder: {name}')
 
-        if isinstance(module, nn.Linear) and module.bias is not None:
-            module.bias.data.zero_()
 
 class CrisisVitDs(nn.Module):
-    def __init__(self, model_name, config):
-        super(CrisisVitDs, self).__init__()
+    def __init__(self, model_name, config, encoder_weights='mae_finetuned_vit_base.pth'):
+        super().__init__()
+        encoder = build_visual_encoder(model_name, config, encoder_weights)
+        width = encoder.num_features
+        self.cls_head_dt = nn.Linear(width, 7)
+        self.cls_head_info = nn.Linear(width, 2)
+        self.cls_human = nn.Linear(width, 4)
+        self.cls_damage = nn.Linear(width, 3)
+        # Historical optimizer checkpoints identify parameters by their registration order.
+        self.visual_encoder = encoder
+        for head in (self.cls_head_dt, self.cls_head_info, self.cls_human, self.cls_damage):
+            nn.init.normal_(head.weight, std=0.02)
+            nn.init.zeros_(head.bias)
 
-        self.image_res = config['image_res']
-        self.config = config
-
-        self.cls_head_dt = nn.Linear(config['hidden_size'], 7)
-
-        self.cls_head_info = nn.Linear(config['hidden_size'], 2)
-
-        self.cls_human = nn.Linear(config['hidden_size'], 4)
-
-        self.cls_damage = nn.Linear(config['hidden_size'], 3)
-
-        self.apply(self.init_weights)
-
-        if model_name == 'MAE':
-            self.visual_encoder = self.prepare_mae_model('vit_base_patch16', 'mae_finetuned_vit_base.pth')
-            print("We load the visual encoder weights from MAE")
-
-        elif model_name == 'ViT':
-            self.visual_encoder = self.prepare_vit_model(config)
-            print("We load the visual encoder weights from ViT")
-
-        elif model_name =='resnet':
-            self.visual_encoder = self.prepare_resnet_model()
-            print("We load the visual encoder weights from ResNet")
-
-    def prepare_resnet_model(self):
-        model = timm.create_model('resnet18', pretrained=True)
-        return model
-
-
+    def task_head(self, task):
+        return {'dt': self.cls_head_dt, 'info': self.cls_head_info,
+                'human': self.cls_human, 'damage': self.cls_damage}[task]
 
     def forward(self, image, labels=None, task='info', train=True):
-        # image: (batch_size, 3, image_res, image_res)
-        if task == 'info':
-            out = self.visual_encoder.forward_features(image)
-            preds_info = self.cls_head_info(out)
-            if train:
-                loss = F.cross_entropy(preds_info, labels)
-                return loss
-            else:
-                return preds_info
-
-        elif task == 'damage':
-            out = self.visual_encoder.forward_features(image)
-            preds_damage = self.cls_damage(out)
-            if train:
-                loss = F.cross_entropy(preds_damage, labels)
-                return loss
-            else:
-                return preds_damage
-
-        elif task == 'human':
-            out = self.visual_encoder.forward_features(image)
-            preds_human = self.cls_human(out)
-            if train:
-                loss = F.cross_entropy(preds_human, labels)
-                return loss
-            else:
-                return preds_human
-
-        elif task == 'dt':
-            out = self.visual_encoder.forward_features(image)
-            preds_dt = self.cls_head_dt(out)
-            if train:
-                loss = F.cross_entropy(preds_dt, labels)
-                return loss
-            else:
-                return preds_dt
-
-        else:
-            raise NotImplementedError
-
-    def prepare_mae_model(self, model_name, chkpt_dir, ):
-        model = models_vit.__dict__[model_name](
-            drop_path_rate=self.config['mae']['drop_path'],
-            global_pool=self.config['mae']['global_pool'],
-        )
-        # load model
-        if chkpt_dir is not None:
-            checkpoint = torch.load(chkpt_dir, map_location='cpu')
-            print("Load pre-trained checkpoint of MAE from: %s" % chkpt_dir)
-            msg = model.load_state_dict(checkpoint['model'], strict=False)
-            print("message of loading MAE model: \n", msg)
-
-            # if self.config['mae']['global_pool']:
-            #     assert set(msg.missing_keys) == {'head.weight', 'head.bias', 'fc_norm.weight', 'fc_norm.bias'}
-            # else:
-            #     assert set(msg.missing_keys) == {'head.weight', 'head.bias'}
-
-        return model
-
-    def prepare_vit_model(self, config, visual_model_weight=None):
-
-        if config['image_res'] == 224:
-            model = timm.create_model('vit_base_patch16_224_in21k', pretrained=True)
-            print("The resolution of image is 224")
-        elif config['image_res'] == 384:
-            model = timm.create_model('vit_base_patch16_384', pretrained=True)
-            print("The resolution of image is 384")
-        return model
-
-    def init_weights(self, module):
-        if isinstance(module, (nn.Linear, nn.Embedding)):
-            module.weight.data.normal_(mean=0.0, std=0.02)
-        elif isinstance(module, nn.LayerNorm):
-            module.bias.data.zero_()
-            module.weight.data.fill_(1.0)
-
-        if isinstance(module, nn.Linear) and module.bias is not None:
-            module.bias.data.zero_()
+        features = self.visual_encoder.forward_features(image)
+        if features.ndim == 4:
+            features = self.visual_encoder.global_pool(features)
+        preds = self.task_head(task)(features)
+        return F.cross_entropy(preds, labels) if train else preds

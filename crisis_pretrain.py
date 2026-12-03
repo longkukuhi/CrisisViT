@@ -33,10 +33,9 @@ from engine_pretrain import train_one_epoch
 from torch.utils.data import Dataset
 
 from PIL import Image
-import wandb
 
 def get_args_parser():
-    parser = argparse.ArgumentParser('MAE pre-training', add_help=False)
+    parser = argparse.ArgumentParser('MAE pre-training')
     parser.add_argument('--batch_size', default=64, type=int,
                         help='Batch size per GPU (effective batch size is batch_size * accum_iter * # gpus')
     parser.add_argument('--epochs', default=400, type=int)
@@ -72,7 +71,7 @@ def get_args_parser():
                         help='epochs to warmup LR')
 
     # Dataset parameters
-    parser.add_argument('--data_path', default='./datasets/coco/train2017/', type=str,
+    parser.add_argument('--data_path', default='../datasets/incidentonem_data2img/images/', type=str,
                         help='dataset path')
 
     parser.add_argument('--output_dir', default='./output_dir',
@@ -108,10 +107,10 @@ def get_args_parser():
 
     return parser
 
-def create_dataset(dataset, train_file):
+def create_dataset(dataset, train_file, input_size=224):
 
     transform_train = transforms.Compose([
-        transforms.RandomResizedCrop(args.input_size, scale=(0.2, 1.0), interpolation=3),  # 3 is bicubic
+        transforms.RandomResizedCrop(input_size, scale=(0.2, 1.0), interpolation=3),  # 3 is bicubic
         transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
@@ -174,11 +173,11 @@ def main(args):
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
 
     #dataset_train = datasets.ImageFolder('../../datasets/incidentonem/images/', transform=transform_train)
-    dataset_train = datasets.ImageFolder('../datasets/incidentonem_data2img/images/', transform=transform_train)
+    dataset_train = datasets.ImageFolder(args.data_path, transform=transform_train)
 
-    if True:  # args.distributed:
+    global_rank = misc.get_rank()
+    if args.distributed:
         num_tasks = misc.get_world_size()
-        global_rank = misc.get_rank()
         sampler_train = torch.utils.data.DistributedSampler(
             dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
         )
@@ -200,6 +199,7 @@ def main(args):
         drop_last=True,
     )
     if misc.is_main_process() and args.wandb_enable:
+        import wandb
         wandb_config = {
             'batch_size': args.batch_size,
         }
@@ -212,7 +212,7 @@ def main(args):
 
 
     # define the model
-    model = models_mae.__dict__[args.model](norm_pix_loss=args.norm_pix_loss)
+    model = models_mae.__dict__[args.model](img_size=args.input_size, norm_pix_loss=args.norm_pix_loss)
 
     model.to(device)
 

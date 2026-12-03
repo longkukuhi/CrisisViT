@@ -1,3 +1,4 @@
+image_root: ../datasets/incidentonem/images/images_train
 incidentonem_train: ['data/incidentonm_train.json']
 incidentonem_val: ['data/incidentonm_val.json']
 

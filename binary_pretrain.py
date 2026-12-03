@@ -1,8 +1,9 @@
 import argparse
 import os
-import ruamel.yaml as yaml
+from ruamel.yaml import YAML
 import numpy as np
 import random
+import re
 import time
 import datetime
 import json
@@ -16,10 +17,7 @@ from util import utils
 from util.dataset import create_binary_dataset, create_sampler, create_loader
 from scheduler import create_scheduler
 from optim import create_optimizer
-import wandb
-from torch.utils.data import random_split
-from modeling.crisis_vit import CrisisVitPretrainBinary
-from torch.utils.data import RandomSampler
+from modeling.crisis_vit import CrisisVitPretrainBinary, load_encoder_weights
 
 
 def train_one_epoch(model, data_loader, optimizer, epoch, warmup_steps,
@@ -63,10 +61,12 @@ def train_one_epoch(model, data_loader, optimizer, epoch, warmup_steps,
 
 @torch.no_grad()
 def evaluation(model, data_loader, device):
+    model = utils.evaluation_model(model)
     model.eval()
 
     metric_logger = utils.MetricLogger(delimiter="  ")
 
+    metric_logger.add_meter('acc', utils.SmoothedValue())
     header = 'Evaluation:'
     print_freq = 50
 
@@ -92,79 +92,40 @@ def train_one_task(start_epoch, max_epoch, warmup_steps,
                     model, model_without_ddp,
                     lr_scheduler, optimizer,
                    train_loader, val_loader,
-                   device, config, args, category, task):
+                   device, config, args, category, task, best_val=float('-inf')):
 
 
     print("Start training")
     start_time = time.time()
-    best = 0
-
-    model.create_binary_cls_head()
-
+    best = best_val
     for epoch in range(start_epoch, max_epoch):
-
         if epoch > 0:
             lr_scheduler.step(epoch + warmup_steps)
-
         train_stats = train_one_epoch(model, train_loader, optimizer, epoch, warmup_steps,
-                                      device, lr_scheduler, config, args, task)
-
+                                     device, lr_scheduler, config, args, task)
         val_stats = evaluation(model, val_loader, device)
-
-
-        if utils.is_main_process():
-            if args.evaluate:
-                log_stats = {**{f'val_{k}': v for k, v in val_stats.items()},
-                             'epoch': epoch,
-                             }
-
-                with open(os.path.join(args.output_dir, "log.txt"), "a") as f:
-                    f.write(json.dumps(log_stats) + "\n")
-            else:
-                log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
-                             **{f'val_{k}': v for k, v in val_stats.items()},
-                             'epoch': epoch,
-                             }
-
-                with open(os.path.join(args.output_dir, "log.txt"), "a") as f:
-                    f.write(json.dumps(log_stats) + "\n")
-
-                if float(val_stats['acc']) > best:
-                    save_obj = {
-                        'model': model_without_ddp.state_dict(),
-                        'optimizer': optimizer.state_dict(),
-                        'lr_scheduler': lr_scheduler.state_dict(),
-                        'config': config,
-                        'epoch': epoch,
-                    }
-                    torch.save(save_obj, os.path.join(args.output_dir, f'checkpoint_best_{category}_{task}.pth'))
-                    best = float(val_stats['acc'])
-
-
-        print(f'Best val_acc: {best}')
-
-        if args.evaluate:
-            break
-
-        if args.wandb_enable and utils.is_main_process():
-            wandb.log(train_stats)
-            wandb.log(val_stats)
-
-
+        improved = val_stats['acc'] > best
+        best = max(best, val_stats['acc'])
         lr_scheduler.step(epoch + warmup_steps + 1)
+        if utils.is_main_process():
+            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
+                         **{f'val_{k}': v for k, v in val_stats.items()},
+                         'epoch': epoch, 'category': category, 'task': task}
+            with open(os.path.join(args.output_dir, "log.txt"), "a") as stream:
+                stream.write(json.dumps(log_stats) + "\n")
+            if args.wandb_enable:
+                import wandb
+                wandb.log(log_stats)
+            if improved or epoch == max_epoch - 1:
+                state = {'model': model_without_ddp.state_dict(), 'optimizer': optimizer.state_dict(),
+                         'lr_scheduler': lr_scheduler.state_dict(), 'config': config, 'epoch': epoch,
+                         'category': category, 'task': task, 'best_val_acc': best}
+                if improved:
+                    torch.save(state, os.path.join(args.output_dir, f'checkpoint_best_{category}_{task}.pth'))
+                if epoch == max_epoch - 1:
+                    torch.save(state, os.path.join(args.output_dir, f'checkpoint_last_{category}_{task}.pth'))
         if args.distributed:
             dist.barrier()
-
-    if utils.is_main_process():
-        save_obj = {
-            'model': model_without_ddp.state_dict(),
-            'optimizer': optimizer.state_dict(),
-            'lr_scheduler': lr_scheduler.state_dict(),
-            'config': config,
-            'epoch': epoch,
-        }
-        torch.save(save_obj, os.path.join(args.output_dir, f'checkpoint_last_{category}_{task}.pth'))
-
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
@@ -186,26 +147,22 @@ def inilise_optimization(args, config, device, model):
 
 def create_one_category_dataloader(args, config, category, task):
     print("Creating dataset for task: ", category, task)
-    datasets = create_binary_dataset(category, config, task)
-    # train_dataset, val_dataset = random_split(dataset, [ 0.9,  0.1])
-    # datasets = [train_dataset, val_dataset]
+    datasets = create_binary_dataset(category, config, task, evaluate=args.evaluate)
+    stages = [False] if args.evaluate else [True, False]
+    samplers = (create_sampler(datasets, stages, utils.get_world_size(), utils.get_rank())
+                if args.distributed else [None] * len(stages))
+    sizes = [config['batch_size_train'] if train else config['batch_size_test'] for train in stages]
+    return create_loader(datasets, samplers, sizes, [2] * len(stages), stages, [None] * len(stages))
 
-    if args.distributed:
-        num_tasks = utils.get_world_size()
-        global_rank = utils.get_rank()
-        samplers = create_sampler(datasets, [True], num_tasks, global_rank)
-    else:
-        samplers = [RandomSampler(dataset) for dataset in datasets]
 
-    train_loader, val_loader = create_loader(datasets, samplers,
-                                                 batch_size=[config['batch_size_train'],
-                                                     config['batch_size_test']],
-                                                 num_workers=[2, 2],
-                                                 is_trains=[True, False],
-                                                 collate_fns=[None, None]
-                                                 )
+def checkpoint_task(checkpoint, filename):
+    if 'category' in checkpoint and 'task' in checkpoint:
+        return checkpoint['category'], checkpoint['task']
+    legacy = re.fullmatch(r'checkpoint_(?:best|last)_(incident|places)_(\d+)\.pth', Path(filename).name)
+    if legacy:
+        return legacy.group(1), int(legacy.group(2))
+    raise ValueError('Cannot identify this binary task. Legacy checkpoints need their original filename.')
 
-    return train_loader, val_loader
 
 def main(args, config):
     utils.init_distributed_mode(args)
@@ -229,6 +186,7 @@ def main(args, config):
     warmup_steps = config['schedular']['warmup_epochs']
 
     if utils.is_main_process() and args.wandb_enable:
+        import wandb
         wandb_config = {
             'lr': config['optimizer']['lr'],
             'epochs': config['schedular']['epochs'],
@@ -243,7 +201,12 @@ def main(args, config):
         wandb.save('main_pretrain.py')
         wandb.save('modeling/crisis_vit.py')
 
-    model = CrisisVitPretrainBinary(args.visual_encoder, config)
+    if (args.resume or args.evaluate) and not args.checkpoint:
+        raise ValueError('--resume and --evaluate require a binary --checkpoint')
+    checkpoint = torch.load(args.checkpoint, map_location='cpu') if args.checkpoint else None
+    saved_task = checkpoint_task(checkpoint, args.checkpoint) if args.resume or args.evaluate else None
+    encoder_weights = None if checkpoint is not None else args.visual_encoder_weight
+    model = CrisisVitPretrainBinary(args.visual_encoder, config, encoder_weights)
     model = model.to(device)
 
     model_without_ddp = model
@@ -253,19 +216,13 @@ def main(args, config):
 
 
 
-    if args.checkpoint:
-        checkpoint = torch.load(args.checkpoint, map_location='cpu')
-        state_dict = checkpoint['model']
-        if args.resume:
-            # optimizer.load_state_dict(checkpoint['optimizer'])
-            # lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
-            start_epoch = checkpoint['epoch'] + 1
-
-        msg = model.load_state_dict(state_dict, strict=False)
-        print(msg)
-        print('load checkpoint from %s' % args.checkpoint)
-        # if config['distill'] is True:
-        #     model.copy_params()
+    if checkpoint is not None:
+        weights = checkpoint.get('model', checkpoint)
+        state = {key.removeprefix('module.'): value for key, value in weights.items()}
+        if args.resume or args.evaluate:
+            model_without_ddp.load_state_dict(state, strict=True)
+        else:
+            print(load_encoder_weights(model_without_ddp.visual_encoder, state))
 
     incident_label_dict = {0: 'airplane accident', 1: 'bicycle accident', 2: 'blocked',
      3: 'burned', 4: 'bus accident', 5: 'car accident', 6: 'collapsed', 7: 'damaged',
@@ -331,43 +288,40 @@ def main(args, config):
      47: 'village',
      48: 'volcano'}
 
-    # training for the incident task:
-    print("Training for the incident task")
-    best_incident_acc = {}
+    groups = {'incident': ('incidents', incident_label_dict), 'places': ('places', places_label_dict)}
+    tasks = [(category, task) for category, (_, labels) in groups.items() for task in labels
+             if category != 'incident' or task >= args.start_task]
+    if saved_task is not None:
+        if saved_task not in tasks:
+            raise ValueError(f'Checkpoint task {saved_task} is outside the requested tasks')
+        tasks = [saved_task] if args.evaluate else tasks[tasks.index(saved_task):]
 
-    for task in range(args.start_task, 43):
-        print("Start training for task: ", incident_label_dict[task])
+    for category, task in tasks:
+        split_name, labels = groups[category]
+        print('Binary task:', category, task, labels[task])
+        loaders = create_one_category_dataloader(args, config, split_name, task)
+        if args.evaluate:
+            val_stats = evaluation(model, loaders[0], device)
+            if utils.is_main_process():
+                with open(os.path.join(args.output_dir, 'log.txt'), 'a') as stream:
+                    stream.write(json.dumps({'category': category, 'task': task, 'val_acc': val_stats['acc']}) + "\n")
+            continue
+
         optimizer, lr_scheduler, start_epoch = inilise_optimization(args, config, device, model)
-        train_loader, val_loader = create_one_category_dataloader(args, config, 'incidents', task)
-        best_incident_acc[incident_label_dict[task]] = train_one_task(start_epoch, max_epoch,
-                                                                      warmup_steps,
-                                                                    model, model_without_ddp,
-                                                                    lr_scheduler, optimizer,
-                                                                    train_loader, val_loader,
-                                                                    device, config, args,
-                                                                    category='incident', task=task)
-        torch.cuda.empty_cache()
+        best_val = float('-inf')
+        if args.resume and saved_task == (category, task):
+            optimizer.load_state_dict(checkpoint['optimizer'])
+            lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
+            start_epoch = checkpoint['epoch'] + 1
+            best_val = checkpoint.get('best_val_acc', best_val)
+        else:
+            model_without_ddp.create_binary_cls_head()
+            if args.distributed:
+                for parameter in model_without_ddp.cls_head.parameters():
+                    dist.broadcast(parameter.detach(), src=0)
 
-
-    # training for the places task
-    print("Training for the places task")
-    best_places_acc = {}
-    for task in range(49):
-        print("Start training for task: ", places_label_dict[task])
-        optimizer, lr_scheduler, start_epoch = inilise_optimization(args, config, device, model)
-        train_loader, val_loader = create_one_category_dataloader(args, config, 'places', task)
-        best_places_acc[places_label_dict[task]] = train_one_task(start_epoch, max_epoch, warmup_steps,
-                       model, model_without_ddp,
-                       lr_scheduler, optimizer,
-                       train_loader, val_loader,
-                       device, config, args,
-                       category='places', task=task)
-        torch.cuda.empty_cache()
-
-    print("Best incident acc: ", best_incident_acc)
-    print("Best places acc: ", best_places_acc)
-    #### Model ####
-
+        train_one_task(start_epoch, max_epoch, warmup_steps, model, model_without_ddp,
+                       lr_scheduler, optimizer, *loaders, device, config, args, category, task, best_val)
 
     if utils.is_main_process() and args.wandb_enable:
           wandb.finish()
@@ -377,21 +331,21 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', default='./configs/pretrain.yaml')
     parser.add_argument('--checkpoint', default='')
-    parser.add_argument('--resume', default=False, type=bool)
+    parser.add_argument('--resume', nargs='?', const=True, default=False, type=utils.parse_bool)
     parser.add_argument('--output_dir', default='output/binary_pretrain/')
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--seed', default=None)
-    parser.add_argument('--evaluate', default=False, type=bool)
+    parser.add_argument('--evaluate', nargs='?', const=True, default=False, type=utils.parse_bool)
     parser.add_argument('--world_size', default=1, type=int, help='number of distributed processes')
     parser.add_argument('--dist_url', default='env://', help='url used to set up distributed training')
-    parser.add_argument('--distributed', default=True, type=bool)
+    parser.add_argument('--distributed', nargs='?', const=True, default=True, type=utils.parse_bool)
     parser.add_argument('--start_task', default=0, type=int)
 
 
     # parser.add_argument('--task', default='incidence', type=str)
     parser.add_argument('--visual_encoder', default='MAE')
-    parser.add_argument('--visual_encoder_weight', default='exchange/mae_finetuned_vit_base.pth')
-    parser.add_argument('--image_res', default=224, type=int, help='The resolution of the image')
+    parser.add_argument('--visual_encoder_weight', default='mae_finetuned_vit_base.pth')
+    parser.add_argument('--image_res', default=None, type=int, help='The resolution of the image')
 
     # wandb
     parser.add_argument('--project', type=str, default='IncidentOneM_pretrain_binary',
@@ -402,10 +356,16 @@ if __name__ == '__main__':
                          help='Tag for wandb')
     args = parser.parse_args()
 
-    config = yaml.load(open(args.config, 'r'), Loader=yaml.Loader)
+    yaml = YAML(typ='safe')
+    with open(args.config) as stream:
+        config = yaml.load(stream)
+    if args.image_res is not None:
+        config['image_res'] = args.image_res
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
-    yaml.dump(config, open(os.path.join(args.output_dir, 'config.yaml'), 'w'))
+    if int(os.environ.get('RANK', os.environ.get('SLURM_PROCID', 0))) == 0:
+        with open(os.path.join(args.output_dir, 'config.yaml'), 'w') as stream:
+            yaml.dump(config, stream)
 
     main(args, config)
